@@ -563,6 +563,10 @@ pub struct OutputOptions {
     #[clap(about_ll = "download-output-no-recycle")]
     pub recycle: bool,
 
+    #[clap(long = "merge-output", visible_alias = "pipe-merge-output")]
+    #[clap(about_ll = "download-output-merge-output")]
+    pub merge_output: Option<PathBuf>,
+
     /// Proxy server bind address (default: 127.0.0.1:8080)
     #[clap(long, default_value = "127.0.0.1:8080")]
     pub proxy_mode_listen: String,
@@ -607,23 +611,48 @@ impl OutputOptions {
                 .expect("Invalid proxy mode listen address");
             IoriMerger::proxy(addr)
         } else if self.output_mode.pipe || self.output_mode.pipe_mux {
-            if self.output_mode.pipe_mux {
-                IoriMerger::pipe_mux_with_audio_buffer(
+            let pipe_recycle = if self.merge_output.is_some() {
+                false
+            } else {
+                self.recycle
+            };
+            let pipe = if self.output_mode.pipe_mux {
+                iori::merge::PipeMerger::mux_with_buffer(
+                    pipe_recycle,
                     self.output.unwrap_or("-".into()),
-                    self.recycle,
                     None,
                     streams_hint.unwrap_or(1) > 1,
                     pipe_buffer_segments,
                 )
             } else if let Some(file) = self.output {
                 if file.to_string_lossy() == "-" {
-                    IoriMerger::pipe_with_buffer(self.recycle, pipe_buffer_segments)
+                    iori::merge::PipeMerger::stdout_with_buffer(pipe_recycle, pipe_buffer_segments)
                 } else {
-                    IoriMerger::pipe_to_file(file, self.recycle)
+                    iori::merge::PipeMerger::file(pipe_recycle, file)
                 }
             } else {
-                IoriMerger::pipe_with_buffer(self.recycle, pipe_buffer_segments)
+                iori::merge::PipeMerger::stdout_with_buffer(pipe_recycle, pipe_buffer_segments)
+            };
+
+            if let Some(merge_output) = self.merge_output {
+                cfg_if::cfg_if! {
+                    if #[cfg(feature = "ffmpeg")] {
+                        let auto = iori::merge::AutoMerger::new(
+                            merge_output,
+                            self.recycle,
+                            iori_ffmpeg::FFmpegMerger,
+                            iori_ffmpeg::FFmpegMerger,
+                        );
+                    } else {
+                        let auto = iori::merge::AutoMerger::mkvmerge(merge_output, self.recycle)?;
+                    }
+                }
+                IoriMerger::pipe_and_auto(pipe, auto)
+            } else {
+                IoriMerger::Pipe(pipe)
             }
+        } else if self.merge_output.is_some() {
+            anyhow::bail!("--merge-output can only be used with --pipe or --pipe-mux");
         } else if let Some(mut output) = self.output {
             if output.exists() {
                 log::warn!("Output file exists. Will add suffix automatically.");

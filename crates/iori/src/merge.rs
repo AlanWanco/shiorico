@@ -14,7 +14,10 @@ pub use skip::SkipMerger;
 use tokio::io::AsyncWrite;
 
 use crate::{SegmentFormat, SegmentInfo, cache::CacheSource, error::IoriResult};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub trait Merger {
     /// Result of the merge.
@@ -52,6 +55,7 @@ pub trait Merger {
 
 pub enum IoriMerger<C, M> {
     Pipe(PipeMerger),
+    PipeAndAuto(PipeMerger, AutoMerger<C, M>),
     Skip(SkipMerger),
     Concat(ConcatAfterMerger),
     Auto(AutoMerger<C, M>),
@@ -142,6 +146,10 @@ impl<C, M> IoriMerger<C, M> {
             merge_merger,
         ))
     }
+
+    pub fn pipe_and_auto(pipe: PipeMerger, auto: AutoMerger<C, M>) -> Self {
+        Self::PipeAndAuto(pipe, auto)
+    }
 }
 
 impl<C, M> Merger for IoriMerger<C, M>
@@ -153,7 +161,7 @@ where
 
     fn cancellation_token(&self) -> Option<tokio_util::sync::CancellationToken> {
         match self {
-            Self::Pipe(merger) => merger.cancellation_token(),
+            Self::Pipe(merger) | Self::PipeAndAuto(merger, _) => merger.cancellation_token(),
             _ => None,
         }
     }
@@ -161,6 +169,12 @@ where
     async fn update(&mut self, segment: SegmentInfo, cache: impl CacheSource) -> IoriResult<()> {
         match self {
             Self::Pipe(merger) => merger.update(segment, cache).await,
+            Self::PipeAndAuto(pipe, auto) => {
+                let cache = Arc::new(cache);
+                let pipe_result = pipe.update(segment.clone(), cache.clone()).await;
+                auto.update(segment, cache).await?;
+                pipe_result
+            }
             Self::Skip(merger) => merger.update(segment, cache).await,
             Self::Concat(merger) => merger.update(segment, cache).await,
             Self::Auto(merger) => merger.update(segment, cache).await,
@@ -172,6 +186,12 @@ where
     async fn fail(&mut self, segment: SegmentInfo, cache: impl CacheSource) -> IoriResult<()> {
         match self {
             Self::Pipe(merger) => merger.fail(segment, cache).await,
+            Self::PipeAndAuto(pipe, auto) => {
+                let cache = Arc::new(cache);
+                let pipe_result = pipe.fail(segment.clone(), cache.clone()).await;
+                auto.fail(segment, cache).await?;
+                pipe_result
+            }
             Self::Skip(merger) => merger.fail(segment, cache).await,
             Self::Concat(merger) => merger.fail(segment, cache).await,
             Self::Auto(merger) => merger.fail(segment, cache).await,
@@ -183,6 +203,15 @@ where
     async fn finish(&mut self, cache: impl CacheSource) -> IoriResult<Self::Result> {
         match self {
             Self::Pipe(merger) => merger.finish(cache).await,
+            Self::PipeAndAuto(pipe, auto) => {
+                let cache = Arc::new(cache);
+                let pipe_result = pipe.finish(cache.clone()).await;
+                if let Err(err) = &pipe_result {
+                    tracing::warn!("Pipe output finished with error ({err}); continuing post-merge.");
+                }
+                auto.finish(cache).await?;
+                pipe_result
+            }
             Self::Skip(merger) => merger.finish(cache).await,
             Self::Concat(merger) => merger.finish(cache).await,
             Self::Auto(merger) => merger.finish(cache).await,
@@ -239,6 +268,63 @@ impl AutoMergerMerge for () {
     where
         O: AsRef<Path> + Send,
     {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{StreamType, cache::memory::MemoryCacheSource};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn pipe_and_auto_pipes_and_merges_segments() -> IoriResult<()> {
+        let cache = Arc::new(MemoryCacheSource::new());
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "shiorico_pipe_and_auto_test_{}",
+            rand::random::<u64>()
+        ));
+        tokio::fs::create_dir_all(&dir).await?;
+        let merge_output = dir.join("merged.ts");
+
+        let (pipe_tx, mut pipe_rx) = tokio::io::duplex(1024);
+        let pipe = PipeMerger::writer(false, pipe_tx);
+        let auto = AutoMerger::new(merge_output.clone(), false, (), ());
+        let mut merger = IoriMerger::pipe_and_auto(pipe, auto);
+
+        let reader_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut pipe_rx, &mut buf).await?;
+            Ok::<_, std::io::Error>(buf)
+        });
+
+        for (seq, payload) in [(0, b"AAA".as_slice()), (1, b"BBB".as_slice())] {
+            let segment = SegmentInfo {
+                stream_id: 0,
+                sequence: seq,
+                file_name: format!("{seq}.ts"),
+                stream_type: StreamType::Video,
+                format: SegmentFormat::Mpeg2TS,
+                ..Default::default()
+            };
+            let mut writer = cache.open_writer(&segment).await?.unwrap();
+            writer.write_all(payload).await?;
+            writer.shutdown().await?;
+            drop(writer);
+            merger.update(segment, cache.clone()).await?;
+        }
+
+        merger.finish(cache).await?;
+
+        let piped = reader_task.await.unwrap()?;
+        assert_eq!(piped, b"AAABBB");
+
+        let merged = tokio::fs::read(&merge_output).await?;
+        assert_eq!(merged, b"AAABBB");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
         Ok(())
     }
 }
