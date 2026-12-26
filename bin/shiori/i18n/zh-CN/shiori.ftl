@@ -67,4 +67,4 @@ download-output-pipe-mux = 使用 FFmpeg 混流，仅在 `--pipe` 生效时有�
 download-output-pipe-to = 使用 Pipe 输出到指定路径
 download-output-experimental-proxy = {"["}实验性功能] 启动一个 HTTP Server 并提供 M3U8 给其他客户端使用
 download-output-no-recycle = 保留已下载的分片
-download-output-merge-output = 转播（`--pipe` / `--pipe-mux`）结束后自动将缓存分片合并到此文件
+download-output-merge-output = 转播（`--pipe` / `--pipe-mux`）结束后自动将缓存分片合并到文件（可省略路径或传目录以使用自动标题）

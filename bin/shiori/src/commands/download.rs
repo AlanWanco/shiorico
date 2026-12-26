@@ -316,6 +316,15 @@ where
         if self.decrypt.key.is_none() {
             self.decrypt.key = from.decrypt.key;
         }
+        if let Some(merge_output) = self.output.merge_output.as_mut() {
+            if let Some(title) = from.output.output.as_ref() {
+                if merge_output.as_os_str().is_empty() {
+                    *merge_output = title.clone();
+                } else if is_merge_output_dir_hint(merge_output) {
+                    *merge_output = merge_output.join(title);
+                }
+            }
+        }
         if self.output.output.is_none() && !self.output.output_mode.pipe {
             self.output.output = from.output.output;
         }
@@ -563,7 +572,12 @@ pub struct OutputOptions {
     #[clap(about_ll = "download-output-no-recycle")]
     pub recycle: bool,
 
-    #[clap(long = "merge-output", visible_alias = "pipe-merge-output")]
+    #[clap(
+        long = "merge-output",
+        visible_alias = "pipe-merge-output",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
     #[clap(about_ll = "download-output-merge-output")]
     pub merge_output: Option<PathBuf>,
 
@@ -611,6 +625,13 @@ impl OutputOptions {
                 .expect("Invalid proxy mode listen address");
             IoriMerger::proxy(addr)
         } else if self.output_mode.pipe || self.output_mode.pipe_mux {
+            if let Some(merge_output) = self.merge_output.as_deref() {
+                if merge_output.as_os_str().is_empty() || is_merge_output_dir_hint(merge_output) {
+                    anyhow::bail!(
+                        "--merge-output requires a file path when the source does not provide a title"
+                    );
+                }
+            }
             let pipe_recycle = if self.merge_output.is_some() {
                 false
             } else {
@@ -681,6 +702,14 @@ impl OutputOptions {
     }
 }
 
+fn is_merge_output_dir_hint(path: &std::path::Path) -> bool {
+    path.is_dir()
+        || path
+            .to_string_lossy()
+            .ends_with(std::path::MAIN_SEPARATOR)
+        || path.to_string_lossy().ends_with('/')
+}
+
 type ShioriDownloadCommand = DownloadCommand<InspectorOptions>;
 
 struct DownloadInspectorArguments<'a, T> {
@@ -717,11 +746,17 @@ pub async fn download(me: ShioriDownloadCommand, _shiori_args: ShioriArgs) -> an
     } else {
         inspector
     };
-    let skip_title = me.output.output.is_some()
-        || me.output.output_mode.pipe
-        || me.output.output_mode.pipe_mux
-        || me.output.output_mode.no_merge
-        || me.output.output_mode.proxy_mode;
+    let merge_output_needs_title = me
+        .output
+        .merge_output
+        .as_deref()
+        .is_some_and(|p| p.as_os_str().is_empty() || is_merge_output_dir_hint(p));
+    let skip_title = !merge_output_needs_title
+        && (me.output.output.is_some()
+            || me.output.output_mode.pipe
+            || me.output.output_mode.pipe_mux
+            || me.output.output_mode.no_merge
+            || me.output.output_mode.proxy_mode);
     let inspector_arguments = DownloadInspectorArguments {
         inner: &me.inspector_options,
         wait: me.wait,
@@ -902,5 +937,56 @@ mod tests {
             false,
         );
         assert!(dual_cursor.is_err());
+    }
+
+    #[test]
+    fn merge_output_supports_auto_title_and_dir_hint() {
+        let from = DownloadCommand::<InspectorOptions>::from(InspectPlaylist {
+            title: Some("Sheeta Live #1".to_string()),
+            playlist_url: "https://example.test/live.m3u8".to_string(),
+            playlist_type: PlaylistType::HLS,
+            ..Default::default()
+        });
+
+        let mut auto_cmd = DownloadCommand::<InspectorOptions>::default();
+        auto_cmd.output.output_mode.pipe_mux = true;
+        auto_cmd.output.output = Some(PathBuf::from("rtmp://example.test/live"));
+        auto_cmd.output.merge_output = Some(PathBuf::from(""));
+        let merged = auto_cmd.merge(from.clone());
+        assert_eq!(
+            merged.output.merge_output.as_deref(),
+            Some(std::path::Path::new("Sheeta Live 1"))
+        );
+
+        let mut dir_cmd = DownloadCommand::<InspectorOptions>::default();
+        dir_cmd.output.output_mode.pipe_mux = true;
+        dir_cmd.output.output = Some(PathBuf::from("rtmp://example.test/live"));
+        dir_cmd.output.merge_output = Some(PathBuf::from("records/"));
+        let merged = dir_cmd.merge(from.clone());
+        assert_eq!(
+            merged.output.merge_output.as_deref(),
+            Some(std::path::Path::new("records/Sheeta Live 1"))
+        );
+
+        let mut explicit_cmd = DownloadCommand::<InspectorOptions>::default();
+        explicit_cmd.output.output_mode.pipe_mux = true;
+        explicit_cmd.output.output = Some(PathBuf::from("rtmp://example.test/live"));
+        explicit_cmd.output.merge_output = Some(PathBuf::from("record.mkv"));
+        let merged = explicit_cmd.merge(from);
+        assert_eq!(
+            merged.output.merge_output.as_deref(),
+            Some(std::path::Path::new("record.mkv"))
+        );
+
+        let empty_opts = OutputOptions {
+            output_mode: OutputModeOptions {
+                pipe_mux: true,
+                ..Default::default()
+            },
+            output: Some(PathBuf::from("rtmp://example.test/live")),
+            merge_output: Some(PathBuf::from("")),
+            ..Default::default()
+        };
+        assert!(empty_opts.into_merger(Some(1), 3).is_err());
     }
 }

@@ -71,4 +71,4 @@ download-output-pipe-mux = Mux with ffmpeg. Only works when `--pipe` is set.
 download-output-pipe-to = Pipe to a file
 download-output-experimental-proxy = {"["}Experimental] Provide a M3U8 manifest for other clients by starting a local HTTP Server
 download-output-no-recycle = Keep the downloaded segments
-download-output-merge-output = After `--pipe` or `--pipe-mux` finishes, automatically merge cached segments to this file
+download-output-merge-output = After `--pipe` or `--pipe-mux` finishes, automatically merge cached segments to a file (omit path or pass a directory to use the auto title)
