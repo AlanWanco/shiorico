@@ -318,7 +318,7 @@ where
         }
         if let Some(merge_output) = self.output.merge_output.as_mut() {
             if let Some(title) = from.output.output.as_ref() {
-                if merge_output.as_os_str().is_empty() {
+                if merge_output.as_os_str().is_empty() || merge_output == std::path::Path::new(".") {
                     *merge_output = title.clone();
                 } else if is_merge_output_dir_hint(merge_output) {
                     *merge_output = merge_output.join(title);
@@ -576,7 +576,7 @@ pub struct OutputOptions {
         long = "merge-output",
         visible_alias = "pipe-merge-output",
         num_args = 0..=1,
-        default_missing_value = ""
+        default_missing_value = "."
     )]
     #[clap(about_ll = "download-output-merge-output")]
     pub merge_output: Option<PathBuf>,
@@ -988,5 +988,39 @@ mod tests {
             ..Default::default()
         };
         assert!(empty_opts.into_merger(Some(1), 3).is_err());
+    }
+
+    #[test]
+    fn merge_output_cli_accepts_flag_without_value() {
+        let cmd = DownloadCommand::<InspectorOptions>::try_parse_from([
+            "download",
+            "https://example.test/live",
+            "--no-tui",
+            "-M",
+            "-o",
+            "rtmp://example.test/live",
+            "--initial-segments",
+            "3",
+            "--wait",
+            "--keep-segments",
+            "--merge-output",
+        ])
+        .unwrap();
+        assert_eq!(
+            cmd.output.merge_output.as_deref(),
+            Some(std::path::Path::new("."))
+        );
+
+        let from = DownloadCommand::<InspectorOptions>::from(InspectPlaylist {
+            title: Some("Sheeta Live #1".to_string()),
+            playlist_url: "https://example.test/live.m3u8".to_string(),
+            playlist_type: PlaylistType::HLS,
+            ..Default::default()
+        });
+        let merged = cmd.merge(from);
+        assert_eq!(
+            merged.output.merge_output.as_deref(),
+            Some(std::path::Path::new("Sheeta Live 1"))
+        );
     }
 }
